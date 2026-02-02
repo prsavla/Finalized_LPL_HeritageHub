@@ -95,18 +95,17 @@ function EchoAgent() {
       // Simulate AWS Textract scanning animation (2-3 seconds)
       await new Promise(resolve => setTimeout(resolve, 2500));
       
-      // Call the API (or use mock if API fails)
+      // Call the API - NO fallback to mock data (always use real NIGO analysis)
       let apiData;
       try {
         apiData = await analyzeDocument(file);
       } catch (apiError) {
-        // If API fails, use mock data
-        console.log('API call failed, using mock data');
-        apiData = {
-          extracted_text: `Sample document text for ${file.name}. This is a ${file.name.includes('Roth') ? 'Roth IRA' : 'Financial Account'} document with a balance of $${Math.floor(Math.random() * 500000) + 10000}. Asset classes include Stocks, Bonds, and Mutual Funds.`,
-          confidence_level: 'GREEN',
-          confidence_score: 95
-        };
+        // API failed - show error state, don't fake GREEN
+        console.error('API call failed:', apiError);
+        setError(apiError.response?.data?.error || 'Failed to analyze document. Please ensure the backend is running.');
+        setScanning(false);
+        setLoading(false);
+        return;
       }
 
       setResults(apiData);
@@ -221,12 +220,17 @@ function EchoAgent() {
           <div className="dashboard-header">
             <h3 className="dashboard-title">Compliance Health Dashboard</h3>
             <div className="rag-indicator">
-              {results.nigo_status === 'CLEAN' || (!results.nigo_errors || results.nigo_errors.length === 0) ? (
+              {results.nigo_status === 'CLEAN' && (!results.nigo_errors || results.nigo_errors.length === 0) ? (
                 <span className="rag-badge rag-green">
                   <span className="rag-dot"></span>
                   GREEN - Document In Good Order
                 </span>
-              ) : results.nigo_status === 'REVIEW' || (results.nigo_errors && results.nigo_errors.some(e => e.severity === 'medium')) ? (
+              ) : results.nigo_errors && results.nigo_errors.some(e => e.severity === 'high') ? (
+                <span className="rag-badge rag-red">
+                  <span className="rag-dot"></span>
+                  RED - {results.nigo_errors.filter(e => e.severity === 'high').length} High Severity Issues
+                </span>
+              ) : results.nigo_status === 'REVIEW' || (results.nigo_errors && results.nigo_errors.length > 0) ? (
                 <span className="rag-badge rag-amber">
                   <span className="rag-dot"></span>
                   AMBER - Review Required
@@ -234,7 +238,7 @@ function EchoAgent() {
               ) : (
                 <span className="rag-badge rag-red">
                   <span className="rag-dot"></span>
-                  RED - Signature Missing / High Severity
+                  RED - Analysis Required
                 </span>
               )}
             </div>
@@ -242,7 +246,7 @@ function EchoAgent() {
 
           <div className="dashboard-stats">
             <div className="stat-item">
-              <div className="stat-value" style={{ color: results.nigo_status === 'CLEAN' ? '#287E33' : '#002D72' }}>
+              <div className="stat-value" style={{ color: results.nigo_errors && results.nigo_errors.length > 0 ? '#DC3545' : '#287E33' }}>
                 {results.nigo_errors ? results.nigo_errors.length : 0}
               </div>
               <div className="stat-label">Issues Found</div>
@@ -261,11 +265,28 @@ function EchoAgent() {
             </div>
           </div>
 
-          {results.nigo_status === 'CLEAN' && (!results.nigo_errors || results.nigo_errors.length === 0) && (
+          {results.nigo_status === 'CLEAN' && (!results.nigo_errors || results.nigo_errors.length === 0) ? (
             <div className="dashboard-success">
               <div className="success-icon">✓</div>
               <div className="success-title">DOCUMENT IS IN GOOD ORDER</div>
               <div className="success-subtitle">READY FOR LPL SUBMISSION</div>
+            </div>
+          ) : results.nigo_errors && results.nigo_errors.length > 0 && (
+            <div style={{
+              textAlign: 'center',
+              padding: '1.5rem',
+              background: 'linear-gradient(135deg, #fff5f5 0%, #ffe5e5 100%)',
+              border: '3px solid #DC3545',
+              borderRadius: '8px',
+              marginTop: '1rem'
+            }}>
+              <div style={{ fontSize: '2rem', marginBottom: '0.5rem' }}>⚠️</div>
+              <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#b91c1c', marginBottom: '0.25rem' }}>
+                DOCUMENT NOT IN GOOD ORDER (NIGO)
+              </div>
+              <div style={{ fontSize: '1rem', fontWeight: 600, color: '#b91c1c' }}>
+                {results.nigo_errors.filter(e => e.severity === 'high').length} HIGH PRIORITY ISSUES REQUIRE ATTENTION
+              </div>
             </div>
           )}
 

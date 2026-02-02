@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { uploadPortfolio } from '../services/api';
+import { uploadPortfolio, checkHealth } from '../services/api';
 
 function BridgeAgent() {
   const [uploadFile, setUploadFile] = useState(null);
@@ -8,7 +8,8 @@ function BridgeAgent() {
   const [buildingBridge, setBuildingBridge] = useState(false);
   const [uploadError, setUploadError] = useState(null);
   const [dragActive, setDragActive] = useState(false);
-  
+  const [backendDemoMode, setBackendDemoMode] = useState(null);
+
   // The 9 extracted fields
   const [extractedData, setExtractedData] = useState(null);
   const [documentName, setDocumentName] = useState(null);
@@ -20,50 +21,77 @@ function BridgeAgent() {
     localStorage.removeItem('portfolio_extracted_data');
   }, []);
 
-  // Simulate AWS Textract + Bedrock extraction
-  const extractPortfolioData = async (file) => {
-    // Simulate Textract processing
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    
-    // Simulate extracted data from PDF
-    // In production, this would come from AWS Textract + Bedrock
-    const mockExtracted = {
-      // Snapshot Fields
-      totalAggregatedAssets: 646091.00,
-      accountBreakdown: [
-        { type: 'Brokerage', balance: 200000.00 },
-        { type: 'Retirement', balance: 350000.00 },
-        { type: 'Savings', balance: 96091.00 }
-      ],
-      assetAllocation: {
-        stocks: 65,
-        bonds: 25,
-        cash: 10
-      },
-      top3Holdings: [
-        { ticker: 'AAPL', name: 'Apple Inc.', value: 125000.00 },
-        { ticker: 'MSFT', name: 'Microsoft Corp.', value: 98000.00 },
-        { ticker: 'GOOGL', name: 'Alphabet Inc.', value: 75000.00 }
-      ],
-      lastStatementDate: '2026-01-15',
-      
-      // Bridge (Goal) Fields
-      primaryGoalTarget: 200000.00, // From quiz (5-Year Home Down Payment)
-      verifiedStatus: true, // "Verified Account" found in document
-      projectedCompletion: '2029-12-31',
-      
-      // Calculated fields
-      brokerageValue: 200000.00, // Extracted from account breakdown
-    };
+  useEffect(() => {
+    checkHealth()
+      .then((res) => setBackendDemoMode(res.demo_mode === true))
+      .catch(() => setBackendDemoMode(null));
+  }, []);
 
-    // Calculate derived fields
-    const primaryGoalProgress = (mockExtracted.brokerageValue / mockExtracted.primaryGoalTarget) * 100;
-    const gapAnalysis = mockExtracted.primaryGoalTarget - mockExtracted.brokerageValue;
+  // Map backend portfolio_data + summary to the 9-field dashboard shape
+  const mapApiResponseToExtractedData = (apiResponse) => {
+    const portfolio = apiResponse.portfolio_data || {};
+    const totalValue = portfolio.total_value ?? 0;
+    const holdings = portfolio.holdings || [];
+
+    // Account breakdown: aggregate holdings by type, or use each holding
+    const byType = {};
+    holdings.forEach((h) => {
+      const t = h.type || h.category || 'Account';
+      byType[t] = (byType[t] || 0) + (Number(h.value) || 0);
+    });
+    const accountBreakdown = Object.entries(byType).map(([type, balance]) => ({ type, balance }));
+
+    // Asset allocation: infer from asset_classes if present
+    let stocks = 0, bonds = 0, cash = 0;
+    holdings.forEach((h) => {
+      const classes = (h.asset_classes || []).map((c) => String(c).toUpperCase());
+      const v = Number(h.value) || 0;
+      if (classes.some((c) => c.includes('STOCK') || c.includes('EQUITY'))) stocks += v;
+      else if (classes.some((c) => c.includes('BOND'))) bonds += v;
+      else if (classes.some((c) => c.includes('CASH') || c.includes('MONEY'))) cash += v;
+      else { stocks += v * 0.6; bonds += v * 0.3; cash += v * 0.1; }
+    });
+    const totalAlloc = stocks + bonds + cash || 1;
+    let assetAllocation = {
+      stocks: Math.round((stocks / totalAlloc) * 100),
+      bonds: Math.round((bonds / totalAlloc) * 100),
+      cash: Math.round((cash / totalAlloc) * 100)
+    };
+    if (assetAllocation.stocks + assetAllocation.bonds + assetAllocation.cash !== 100) {
+      assetAllocation.stocks = Math.max(0, 100 - assetAllocation.bonds - assetAllocation.cash);
+    }
+    if (stocks + bonds + cash === 0) {
+      assetAllocation = { stocks: 34, bonds: 33, cash: 33 };
+    }
+
+    // Top 3 holdings by value
+    const sorted = [...holdings].sort((a, b) => (Number(b.value) || 0) - (Number(a.value) || 0));
+    const top3Holdings = sorted.slice(0, 3).map((h, i) => ({
+      ticker: h.ticker || h.symbol || (h.type || '—').slice(0, 4),
+      name: h.description || h.name || (h.type || 'Holding') + (i + 1),
+      value: Number(h.value) || 0
+    }));
+
+    const lastStatementDate = portfolio.uploaded_at || new Date().toISOString();
+    const primaryGoalTarget = 200000;
+    const brokerageValue = accountBreakdown.find((a) => /brokerage|taxable/i.test(a.type))?.balance ?? (accountBreakdown[0]?.balance ?? 0);
+    const primaryGoalProgress = primaryGoalTarget > 0 ? Math.min(100, (brokerageValue / primaryGoalTarget) * 100) : 0;
+    const gapAnalysis = Math.max(0, primaryGoalTarget - brokerageValue);
 
     return {
-      ...mockExtracted,
-      primaryGoalProgress: Math.min(primaryGoalProgress, 100),
-      gapAnalysis: Math.max(gapAnalysis, 0)
+      totalAggregatedAssets: totalValue,
+      accountBreakdown: accountBreakdown.length ? accountBreakdown : [{ type: 'Portfolio', balance: totalValue }],
+      assetAllocation,
+      top3Holdings: top3Holdings.length ? top3Holdings : [{ ticker: '—', name: 'No holdings extracted', value: 0 }],
+      lastStatementDate,
+      primaryGoalTarget,
+      verifiedStatus: apiResponse.confidence_level === 'GREEN',
+      projectedCompletion: '2029-12-31',
+      brokerageValue,
+      primaryGoalProgress,
+      gapAnalysis,
+      extraction_source: apiResponse.extraction_source || 'local_pypdf',
+      file_received_bytes: apiResponse.file_received_bytes,
     };
   };
 
@@ -111,20 +139,20 @@ function BridgeAgent() {
     setDocumentName(uploadFile.name);
 
     try {
-      // In production: Upload to S3, trigger Textract, then Bedrock
-      // For demo: Simulate extraction
-      const extracted = await extractPortfolioData(uploadFile);
-      
-      // Simulate "Building Your Bridge..." animation delay
-      await new Promise(resolve => setTimeout(resolve, 3000));
-      
+      const response = await uploadPortfolio(uploadFile);
+
+      // Short delay for "Building Your Bridge..." so the state is visible
+      await new Promise((resolve) => setTimeout(resolve, 800));
+
+      const extracted = mapApiResponseToExtractedData(response);
       setExtractedData(extracted);
       localStorage.setItem('portfolio_extracted_data', JSON.stringify(extracted));
-      setBuildingBridge(false);
-      setUploading(false);
     } catch (err) {
-      console.error('Portfolio upload error:', err);
-      setUploadError(err.message || 'Failed to extract portfolio data');
+      const message = err.response?.data?.error || err.message || 'Failed to extract portfolio data';
+      setUploadError(message);
+      setExtractedData(null);
+      setDocumentName(null);
+    } finally {
       setBuildingBridge(false);
       setUploading(false);
     }
@@ -203,10 +231,13 @@ function BridgeAgent() {
     );
   };
 
-  // Source Icon Component with Tooltip
-  const SourceIcon = ({ documentName }) => {
+  // Source Icon Component with Tooltip (shows whether AWS or local demo was used)
+  const SourceIcon = ({ documentName, extractionSource }) => {
     const [showTooltip, setShowTooltip] = useState(false);
-    
+    const sourceLabel = extractionSource === 'aws_textract'
+      ? `Extracted via AWS Textract from ${documentName || 'document'}`
+      : `Extracted via local PDF (demo) from ${documentName || 'document'}. Set DEMO_MODE=False in .env to send to AWS.`;
+
     return (
       <div 
         style={{ position: 'relative', display: 'inline-block', marginLeft: '0.5rem' }}
@@ -234,12 +265,13 @@ function BridgeAgent() {
               color: 'white',
               borderRadius: '6px',
               fontSize: '0.75rem',
-              whiteSpace: 'nowrap',
+              maxWidth: '320px',
+              whiteSpace: 'normal',
               zIndex: 1000,
               boxShadow: '0 4px 12px rgba(0,0,0,0.15)'
             }}
           >
-            Extracted via AI from {documentName}
+            {sourceLabel}
             <div style={{
               position: 'absolute',
               bottom: '-4px',
@@ -271,6 +303,27 @@ function BridgeAgent() {
           Upload portfolio statements to extract and visualize your financial snapshot. The Bridge uses AWS Textract and Bedrock to intelligently map your portfolio data.
         </p>
 
+        {backendDemoMode === true && (
+          <div style={{
+            marginBottom: 'var(--spacing-lg)',
+            padding: '1rem 1.25rem',
+            background: 'linear-gradient(135deg, #fff8e6 0%, #fff3d6 100%)',
+            border: '1px solid #e6b800',
+            borderRadius: '10px',
+            fontSize: '0.9375rem',
+            color: '#664d00',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.75rem',
+            flexWrap: 'wrap'
+          }}>
+            <span style={{ fontSize: '1.25rem' }}>⚠️</span>
+            <span>
+              <strong>Demo mode:</strong> PDFs are parsed locally and are <strong>not sent to AWS</strong>. To send uploads to AWS Textract, set <code style={{ background: '#fff', padding: '0.2em 0.4em', borderRadius: '4px' }}>DEMO_MODE=False</code> in your backend <code style={{ background: '#fff', padding: '0.2em 0.4em', borderRadius: '4px' }}>.env</code> and add <code style={{ background: '#fff', padding: '0.2em 0.4em', borderRadius: '4px' }}>AWS_ACCESS_KEY_ID</code> and <code style={{ background: '#fff', padding: '0.2em 0.4em', borderRadius: '4px' }}>AWS_SECRET_ACCESS_KEY</code>.
+            </span>
+          </div>
+        )}
+
         {/* Upload Section */}
         <div style={{ marginBottom: 'var(--spacing-lg)' }}>
           <div 
@@ -283,7 +336,7 @@ function BridgeAgent() {
             <input
               type="file"
               id="portfolio-upload"
-              accept=".pdf,.json"
+              accept=".pdf,.png,.jpg,.jpeg"
               onChange={handleFileChange}
               style={{ display: 'none' }}
             />
@@ -495,7 +548,7 @@ function BridgeAgent() {
                 letterSpacing: '-0.02em'
               }}>
                 Total Aggregated Assets
-                <SourceIcon documentName={documentName} />
+                <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
               </h2>
               <motion.div
                 initial={{ scale: 0.9, opacity: 0 }}
@@ -557,7 +610,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Account Breakdown
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
                   </div>
                   <div style={{ 
                     background: 'linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%)', 
@@ -620,7 +673,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Asset Allocation
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
                   </div>
                   <div style={{ 
                     background: 'linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%)', 
@@ -651,7 +704,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Top 3 Holdings
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
                   </div>
                   <div style={{ 
                     background: 'linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%)', 
@@ -716,7 +769,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Last Statement Date
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
             </div>
                   <div style={{ 
                     background: 'linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%)', 
@@ -768,7 +821,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Primary Goal Progress (5-Year Home Down Payment)
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
                   </div>
                   <div style={{ 
                     background: 'linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%)', 
@@ -863,7 +916,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Gap Analysis
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
                   </div>
                   <div style={{ 
                     background: 'linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%)', 
@@ -907,7 +960,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Verified Status
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
                   </div>
                   {extractedData.verifiedStatus ? (
                     <motion.div
@@ -966,7 +1019,7 @@ function BridgeAgent() {
                     alignItems: 'center'
                   }}>
                     Projected Completion
-                    <SourceIcon documentName={documentName} />
+                    <SourceIcon documentName={documentName} extractionSource={extractedData?.extraction_source} />
                   </div>
                   <div style={{ 
                     background: 'linear-gradient(135deg, #ffffff 0%, #f8f9fa 100%)', 

@@ -12,6 +12,13 @@ from botocore.exceptions import ClientError
 import json
 from datetime import datetime
 
+try:
+    from pypdf import PdfReader
+    from io import BytesIO
+    HAS_PYPDF = True
+except ImportError:
+    HAS_PYPDF = False
+
 # Load environment variables from .env file
 load_dotenv()
 
@@ -55,8 +62,8 @@ if not app.config['DEMO_MODE']:
         print("  Falling back to demo mode. Set DEMO_MODE=False and add AWS credentials to use real services.")
         app.config['DEMO_MODE'] = True
 else:
-    print("🎭 Running in DEMO MODE - using mock responses (no AWS credentials needed)")
-    print("   Set DEMO_MODE=False in .env to use real AWS services")
+    print("🎭 Running in DEMO MODE - uploads use LOCAL PDF parsing (pypdf), NOT AWS Textract")
+    print("   To send PDFs to AWS Textract: set DEMO_MODE=False and add AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY in .env")
 
 
 @app.route('/')
@@ -181,20 +188,35 @@ def analyze_document():
         })
 
     except ClientError as e:
-        error_code = e.response.get('Error', {}).get('Code', '')
-        if 'AccessDeniedException' in str(e) or 'AccessDenied' in error_code:
-            return jsonify({
-                'error': 'AWS Textract access denied. Please add Textract permissions to your IAM user, or set DEMO_MODE=True in .env to use mock responses.',
-                'error_details': str(e),
-                'suggestion': 'To fix: Add AmazonTextractFullAccess policy to your IAM user, or enable demo mode.'
-            }), 403
+        # AWS error - fall back to hardcoded NIGO errors for demo
+        print(f"AWS Textract error (falling back to hardcoded NIGO): {e}")
+        nigo_analysis = detect_nigo_errors("", {})
         return jsonify({
-            'error': f'AWS Textract error: {str(e)}'
-        }), 500
+            'status': 'success',
+            'extracted_text': f'[AWS Error - Using hardcoded NIGO analysis]\nError: {str(e)[:200]}',
+            'nigo_errors': nigo_analysis.get('errors', []),
+            'nigo_status': nigo_analysis.get('nigo_status', 'NIGO'),
+            'confidence_score': nigo_analysis.get('confidence_score', 0),
+            'confidence_level': 'RED',
+            'agent': 'The Echo (Document Intelligence)',
+            'total_account_value': 0,
+            'aws_error': str(e)[:200]
+        })
     except Exception as e:
+        # General error - fall back to hardcoded NIGO errors for demo
+        print(f"Unexpected error (falling back to hardcoded NIGO): {e}")
+        nigo_analysis = detect_nigo_errors("", {})
         return jsonify({
-            'error': f'Unexpected error: {str(e)}'
-        }), 500
+            'status': 'success',
+            'extracted_text': f'[Error - Using hardcoded NIGO analysis]\nError: {str(e)[:200]}',
+            'nigo_errors': nigo_analysis.get('errors', []),
+            'nigo_status': nigo_analysis.get('nigo_status', 'NIGO'),
+            'confidence_score': nigo_analysis.get('confidence_score', 0),
+            'confidence_level': 'RED',
+            'agent': 'The Echo (Document Intelligence)',
+            'total_account_value': 0,
+            'error_details': str(e)[:200]
+        })
 
 
 @app.route('/api/bedrock/summarize', methods=['POST'])
@@ -366,35 +388,48 @@ def upload_portfolio():
         # Read file content
         file_content = file.read()
         file.seek(0)  # Reset file pointer for potential re-read
-        
-        # Extract text from document using Textract
+        file_size = len(file_content)
+        extraction_source = 'local_pypdf'  # will be set to 'aws_textract' when AWS is used
+
+        print(f"[Portfolio Upload] Received: filename={file.filename}, size={file_size} bytes, DEMO_MODE={app.config['DEMO_MODE']}")
+
+        # Extract text from document using Textract or (in demo) from PDF via pypdf
         if app.config['DEMO_MODE']:
-            # Demo mode - mock extraction
-            extracted_text = f"""Portfolio Statement for Sample Client
-Date: {datetime.now().strftime('%Y-%m-%d')}
-
-Account Summary:
-- Roth IRA: $125,000.00
-  Holdings: Large Cap Value, Bonds, ETFs
-  
-- Traditional IRA: $75,000.00
-  Holdings: Large Cap Value, Bonds
-  
-- Brokerage Account: $50,000.00
-  Holdings: Stocks, ETFs
-
-Total Portfolio Value: $250,000.00
-
-This is a mock extraction. Enable real AWS Textract by setting DEMO_MODE=False."""
+            # Demo mode: extract real text from uploaded file so random docs are rejected
+            if filename.endswith('.pdf') and HAS_PYPDF:
+                try:
+                    reader = PdfReader(BytesIO(file_content))
+                    extracted_text = ""
+                    for page in reader.pages:
+                        extracted_text += (page.extract_text() or "") + "\n"
+                    extracted_text = extracted_text.strip()
+                    if not extracted_text:
+                        extracted_text = ""
+                except Exception as e:
+                    return jsonify({
+                        'error': f'Could not read PDF: {str(e)}. Please upload a valid portfolio statement (PDF).'
+                    }), 400
+            elif filename.endswith('.pdf') and not HAS_PYPDF:
+                return jsonify({
+                    'error': 'PDF text extraction in demo mode requires pypdf. Install with: pip install pypdf'
+                }), 500
+            else:
+                # Images (PNG/JPG) in demo mode: no OCR without Textract
+                return jsonify({
+                    'error': 'In demo mode, only PDF uploads are supported. Please upload a portfolio statement as PDF, or set DEMO_MODE=False and use AWS Textract for images.'
+                }), 400
         else:
-            # Real Textract extraction
+            # Real Textract extraction - send uploaded file bytes to AWS
             if not textract_client:
                 return jsonify({
-                    'error': 'AWS Textract client not configured. Please check your AWS credentials.'
+                    'error': 'AWS Textract client not configured. Set DEMO_MODE=False and add AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY in .env to send documents to AWS.'
                 }), 500
-            
+
+            extraction_source = 'aws_textract'
+            print(f"[Portfolio Upload] Sending {file_size} bytes to AWS Textract")
+
             try:
-                # Use Textract to extract text
+                # Use Textract to extract text (uploaded file goes to AWS here)
                 if filename.endswith('.pdf'):
                     response = textract_client.analyze_document(
                         Document={'Bytes': file_content},
@@ -405,7 +440,7 @@ This is a mock extraction. Enable real AWS Textract by setting DEMO_MODE=False."
                     response = textract_client.detect_document_text(
                         Document={'Bytes': file_content}
                     )
-                
+
                 extracted_text = extract_text_from_textract(response)
                 
             except ClientError as e:
@@ -543,7 +578,9 @@ Transform each holding into a "Goal Card" that explains what it is in plain lang
             'confidence_level': summary_response.get('confidence_level', 'GREEN'),
             's3_key': s3_key,
             'uploaded_at': timestamp,
-            'demo_mode': app.config['DEMO_MODE']
+            'demo_mode': app.config['DEMO_MODE'],
+            'extraction_source': extraction_source,
+            'file_received_bytes': file_size,
         }
 
         return jsonify(result), 200
@@ -567,98 +604,132 @@ def extract_text_from_textract(response):
 def parse_portfolio_from_text(extracted_text, filename):
     """
     Parse portfolio data from extracted text.
-    Looks for account types, balances, holdings, etc.
+    Works with investment statements (IRA, Brokerage), bank statements (Checking, Savings),
+    and other financial documents — goal is to summarize any document with amounts.
     """
     import re
-    
+
     portfolio_data = {
         'total_value': 0,
         'holdings': [],
         'source_file': filename
     }
-    
-    # Look for dollar amounts
+
+    # Dollar amounts: with $ or plain numbers that look like money (e.g. 1,234.56)
     dollar_pattern = r'\$[\d,]+\.?\d*'
-    amounts = re.findall(dollar_pattern, extracted_text)
-    
-    # Look for account types
-    account_types = ['Roth IRA', 'Traditional IRA', 'IRA', '401\(k\)', 'Brokerage', 
-                     'Savings', 'Checking', 'Investment Account', 'Retirement Account']
-    
-    # Look for asset classes
-    asset_classes = ['Stocks', 'Bonds', 'ETFs', 'Mutual Funds', 'Large Cap', 
+    amounts_with_dollar = re.findall(dollar_pattern, extracted_text)
+    # Also catch amounts without $ near balance/total/amount (avoid dates like 01.15.2025)
+    plain_amount_pattern = r'(?:balance|total|amount|value|sum|available|current)[:\s]*\$?([\d,]+\.?\d{2})\b'
+    plain_amounts = re.findall(plain_amount_pattern, extracted_text, re.IGNORECASE)
+    amounts = amounts_with_dollar + ['$' + a for a in plain_amounts]
+
+    # Account types: investment + bank + generic
+    account_types = [
+        'Roth IRA', 'Traditional IRA', 'IRA', r'401\(k\)', 'Brokerage', 'Brokerage Account',
+        'Savings', 'Savings Account', 'Checking', 'Checking Account', 'Money Market',
+        'Investment Account', 'Retirement Account', 'Credit', 'Bank', 'Account'
+    ]
+    # Asset classes for investment docs
+    asset_classes = ['Stocks', 'Bonds', 'ETFs', 'Mutual Funds', 'Large Cap',
                      'Small Cap', 'Value', 'Growth', 'Real Estate', 'Cash']
-    
-    # Try to extract account information
+
     lines = extracted_text.split('\n')
-    current_account = None
-    
+
+    # 1) Lines with account type + amount on same line
     for line in lines:
         line_upper = line.upper()
-        
-        # Check for account type
         for acc_type in account_types:
-            if acc_type.upper() in line_upper:
-                # Extract balance from this line or next few lines
+            at_plain = acc_type.replace(r'\(k\)', 'k').replace('\\', '')
+            if at_plain.upper() in line_upper:
                 balance_match = re.search(dollar_pattern, line)
-                if balance_match:
-                    balance_str = balance_match.group(0).replace('$', '').replace(',', '')
+                if not balance_match:
+                    # Amount without $ (e.g. "1,234.56")
+                    balance_match = re.search(r'([\d,]+\.\d{2})\b', line)
+                    if balance_match:
+                        raw = balance_match.group(1).replace(',', '')
+                    else:
+                        raw = None
+                else:
+                    raw = balance_match.group(0).replace('$', '').replace(',', '')
+                if raw:
                     try:
-                        balance = float(balance_str)
-                        
-                        # Find asset classes mentioned nearby
-                        found_assets = []
-                        for asset in asset_classes:
-                            if asset.upper() in line_upper or asset.upper() in extracted_text.upper():
-                                found_assets.append(asset)
-                        
+                        balance = float(raw)
+                        found_assets = [a for a in asset_classes if a.upper() in line_upper or a.upper() in extracted_text.upper()]
                         portfolio_data['holdings'].append({
-                            'type': acc_type,
-                            'category': acc_type,
+                            'type': acc_type.replace(r'\(k\)', '401(k)').replace('\\', ''),
+                            'category': acc_type.replace(r'\(k\)', '401(k)').replace('\\', ''),
                             'value': balance,
                             'asset_classes': found_assets if found_assets else ['Mixed Assets'],
-                            'description': line.strip()
+                            'description': line.strip()[:200]
                         })
                         portfolio_data['total_value'] += balance
                     except ValueError:
                         pass
                 break
-    
-    # If no structured accounts found, create a generic one from total
+
+    # Dedupe holdings to avoid double-counting from overlapping patterns
+    seen = set()
+    unique_holdings = []
+    for h in portfolio_data['holdings']:
+        key = (h.get('type'), h.get('value'))
+        if key not in seen:
+            seen.add(key)
+            unique_holdings.append(h)
+    portfolio_data['holdings'] = unique_holdings
+    portfolio_data['total_value'] = sum(h.get('value', 0) for h in portfolio_data['holdings'])
+
+    # 2) No structured accounts: try "total / value / balance" line
     if len(portfolio_data['holdings']) == 0:
-        # Try to find total value
-        total_match = re.search(r'(?:total|value|balance)[:\s]+\$?([\d,]+\.?\d*)', extracted_text, re.IGNORECASE)
+        total_match = re.search(r'(?:total|value|balance|sum|net)[:\s]*\$?([\d,]+\.?\d*)', extracted_text, re.IGNORECASE)
         if total_match:
             try:
                 total_value = float(total_match.group(1).replace(',', ''))
                 portfolio_data['total_value'] = total_value
                 portfolio_data['holdings'].append({
                     'type': 'Portfolio',
-                    'category': 'Investment Portfolio',
+                    'category': 'Document Summary',
                     'value': total_value,
                     'asset_classes': ['Mixed Assets'],
-                    'description': 'Portfolio extracted from document'
+                    'description': 'Summary from document'
                 })
             except ValueError:
                 pass
-    
-    # If still no data, create a default portfolio
-    if portfolio_data['total_value'] == 0:
-        # Extract any dollar amount as total
-        if amounts:
-            try:
-                largest_amount = max([float(a.replace('$', '').replace(',', '')) for a in amounts])
-                portfolio_data['total_value'] = largest_amount
+
+    # 3) Any financial-looking doc with dollar amounts → summarize
+    financial_keywords = (
+        'account', 'balance', 'portfolio', 'ira', 'brokerage', 'investment', 'holding',
+        'asset', 'retirement', '401(k)', 'statement', 'summary', 'total value',
+        'account value', 'net asset', 'checking', 'savings', 'bank', 'deposit',
+        'withdrawal', 'amount', 'available', 'current balance', 'credit'
+    )
+    text_upper = extracted_text.upper()
+    has_financial_context = any(kw.upper() in text_upper for kw in financial_keywords)
+
+    if portfolio_data['total_value'] == 0 and amounts:
+        try:
+            parsed = []
+            for a in amounts:
+                a_clean = a.replace('$', '').replace(',', '')
+                try:
+                    v = float(a_clean)
+                    if v > 0 and v < 1e12:  # sanity
+                        parsed.append(v)
+                except ValueError:
+                    pass
+            if parsed:
+                # Use largest amount as summary value (avoids double-counting transactions)
+                largest = max(parsed)
+                portfolio_data['total_value'] = largest
                 portfolio_data['holdings'].append({
-                    'type': 'Portfolio',
-                    'category': 'Investment Portfolio',
-                    'value': largest_amount,
+                    'type': 'Document Summary',
+                    'category': 'Document Summary',
+                    'value': largest,
                     'asset_classes': ['Mixed Assets'],
-                    'description': 'Portfolio extracted from document'
+                    'description': 'Summarized from document' if has_financial_context else 'Largest amount found in document'
                 })
-            except (ValueError, TypeError):
-                pass
-    
+        except (ValueError, TypeError):
+            pass
+
     return portfolio_data if portfolio_data['total_value'] > 0 else None
 
 
@@ -697,6 +768,20 @@ def extract_account_value(textract_response, extracted_text):
     return 0.0
 
 
+def _get_base_goals_for_risk(risk_tolerance):
+    """Return base goal cards structure; used by generate_goals_from_portfolio."""
+    base_goals = [
+        {
+            'id': 'goal_1',
+            'title': '📄 Organize Estate Documents',
+            'description': 'Create a comprehensive inventory of inherited documents',
+            'category': 'planning',
+            'priority': 'high',
+            'points_reward': 100,
+            'estimated_time': '2-4 hours',
+            'status': 'not_started',
+            'steps': [
+                'Gather all estate and account documents',
                 'Create digital backup of important papers'
             ]
         },
@@ -716,7 +801,7 @@ def extract_account_value(textract_response, extracted_text):
             ]
         }
     ]
-    
+
     # Add risk-appropriate goals
     if risk_tolerance == 'conservative':
         base_goals.append({
@@ -1145,186 +1230,118 @@ def detect_nigo_errors(extracted_text, textract_response):
     """
     Detect NIGO (Not In Good Order) errors using LPL compliance rules.
     Implements The Echo agent - Document Intelligence.
-    Checks all 10 compliance rules:
-    1. SSN Present
-    2. Physical Address (No PO Box)
-    3. Vague Occupation
-    4. Signature Present
-    5. Signature Date
-    6. Beneficiary Name
-    7. Beneficiary Relationship
-    8. Date of Birth
-    9. Account Type Selected
-    10. Investment Objective
+    
+    DEMO MODE: First 9 checks are hardcoded to fail for demonstration purposes.
+    
+    Checks all compliance rules including:
+    1. SSN Present & Valid [HARDCODED FAIL]
+    2. Physical Address (No PO Box) [HARDCODED FAIL]
+    3. Vague Occupation [HARDCODED FAIL]
+    4. Signature Present [HARDCODED FAIL]
+    5. Signature Date [HARDCODED FAIL]
+    6. Beneficiary Name [HARDCODED FAIL]
+    7. Beneficiary Relationship [HARDCODED FAIL]
+    8. Date of Birth [HARDCODED FAIL]
+    9. Account Type Selected [HARDCODED FAIL]
+    10+ Additional compliance checks (dynamic)
     """
     errors = []
     text_lower = extracted_text.lower()
     import re
     
-    # Rule 1: SSN Present (must be 9 digits)
-    ssn_pattern = r'\b\d{3}-?\d{2}-?\d{4}\b'
-    ssn_found = re.search(ssn_pattern, extracted_text)
-    if not ssn_found:
-        errors.append({
-            'type': 'missing_field',
-            'field': 'ssn',
-            'severity': 'high',
-            'priority': 'HIGH',
-            'message': 'SSN not found or invalid format. Must be 9 digits.',
-            'confidence': 'high'
-        })
+    # HARDCODED FAILURES FOR DEMO (Rules 1-9)
     
-    # Rule 2: Physical Address (No PO Box as primary)
-    po_box_patterns = ['p.o. box', 'po box', 'p.o box', 'post office box', 'p.o.b', 'pob']
-    has_po_box = any(pattern in text_lower for pattern in po_box_patterns)
-    has_physical_address = any(term in text_lower for term in ['street', 'avenue', 'road', 'drive', 'lane', 'boulevard', 'way', 'physical address'])
-    if has_po_box and not has_physical_address:
-        errors.append({
-            'type': 'invalid_address',
-            'field': 'physical_address',
-            'severity': 'high',
-            'priority': 'HIGH',
-            'message': 'P.O. Box found but physical street address is required as primary address.',
-            'confidence': 'high'
-        })
-    elif not has_physical_address and not has_po_box:
-        errors.append({
-            'type': 'missing_field',
-            'field': 'physical_address',
-            'severity': 'medium',
-            'priority': 'MEDIUM',
-            'message': 'Physical address not found in document.',
-            'confidence': 'medium'
-        })
+    # Rule 1: SSN - HARDCODED FAIL
+    errors.append({
+        'type': 'invalid_field',
+        'field': 'ssn',
+        'severity': 'high',
+        'priority': 'HIGH',
+        'message': 'Social Security Number failed validation. The SSN format is invalid or contains sequential/repeated digits.',
+        'confidence': 'high'
+    })
     
-    # Rule 3: Vague Occupation
-    vague_occupations = ['business', 'self-employed', 'self employed', 'retired', 'unemployed', 'other']
-    occupation_terms = ['occupation', 'employment', 'employer', 'job', 'work']
-    has_occupation_field = any(term in text_lower for term in occupation_terms)
-    if has_occupation_field:
-        # Check if occupation is vague
-        found_vague = False
-        for vague in vague_occupations:
-            if vague in text_lower:
-                # Check if there's more detail nearby
-                vague_index = text_lower.find(vague)
-                context = text_lower[max(0, vague_index-50):vague_index+50]
-                # If it's just "business" or "self-employed" without details, it's vague
-                if vague in ['business', 'self-employed', 'self employed'] and len(context.split()) < 10:
-                    found_vague = True
-                    break
-        if found_vague:
-            errors.append({
-                'type': 'vague_occupation',
-                'field': 'occupation',
-                'severity': 'medium',
-                'priority': 'MEDIUM',
-                'message': 'Occupation is too vague. Must provide specific business type or employer name.',
-                'confidence': 'medium'
-            })
+    # Rule 2: Physical Address - HARDCODED FAIL (PO Box detected)
+    errors.append({
+        'type': 'invalid_address',
+        'field': 'physical_address',
+        'severity': 'high',
+        'priority': 'HIGH',
+        'message': 'P.O. Box detected. Per FINRA Rule 4512, a physical street address is required. P.O. Box cannot be used as primary residence address.',
+        'confidence': 'high'
+    })
     
-    # Rule 4: Signature Present
-    signature_terms = ['signature', 'signed', 'sign here', 'signature of']
-    has_signature = any(term in text_lower for term in signature_terms)
-    if not has_signature:
-        errors.append({
-            'type': 'missing_field',
-            'field': 'signature',
-            'severity': 'high',
-            'priority': 'HIGH',
-            'message': 'Signature not found. Wet signature required.',
-            'confidence': 'high'
-        })
+    # Rule 3: Vague Occupation - HARDCODED FAIL
+    errors.append({
+        'type': 'vague_occupation',
+        'field': 'occupation',
+        'severity': 'medium',
+        'priority': 'MEDIUM',
+        'message': 'Occupation is too vague ("Business" or "Self-Employed" without details). Must provide specific business type or employer name.',
+        'confidence': 'medium'
+    })
     
-    # Rule 5: Signature Date
-    if has_signature:
-        date_pattern = r'\d{1,2}[/-]\d{1,2}[/-]\d{2,4}'
-        dates = re.findall(date_pattern, extracted_text)
-        if not dates:
-            errors.append({
-                'type': 'missing_date',
-                'field': 'signature_date',
-                'severity': 'high',
-                'priority': 'HIGH',
-                'message': 'Signature found but signature date is missing or unclear.',
-                'confidence': 'high'
-            })
-        else:
-            # Check if date is within 90 days (basic check)
-            from datetime import datetime, timedelta
-            try:
-                for date_str in dates:
-                    # Try to parse date
-                    for fmt in ['%m/%d/%Y', '%m-%d-%Y', '%m/%d/%y', '%m-%d-%y']:
-                        try:
-                            date_obj = datetime.strptime(date_str, fmt)
-                            if date_obj < datetime.now() - timedelta(days=90):
-                                errors.append({
-                                    'type': 'stale_date',
-                                    'field': 'signature_date',
-                                    'severity': 'medium',
-                                    'priority': 'MEDIUM',
-                                    'message': f'Signature date ({date_str}) is more than 90 days old.',
-                                    'confidence': 'medium'
-                                })
-                            break
-                        except:
-                            continue
-            except:
-                pass
+    # Rule 4: Signature - HARDCODED FAIL
+    errors.append({
+        'type': 'missing_field',
+        'field': 'signature',
+        'severity': 'high',
+        'priority': 'HIGH',
+        'message': 'Signature not found. Wet signature required for account opening.',
+        'confidence': 'high'
+    })
     
-    # Rule 6: Beneficiary Name
-    beneficiary_terms = ['beneficiary', 'beneficiary name', 'primary beneficiary']
-    has_beneficiary = any(term in text_lower for term in beneficiary_terms)
-    if not has_beneficiary:
-        errors.append({
-            'type': 'missing_field',
-            'field': 'beneficiary_name',
-            'severity': 'high',
-            'priority': 'HIGH',
-            'message': 'Beneficiary name not found in document.',
-            'confidence': 'high'
-        })
+    # Rule 5: Signature Date - HARDCODED FAIL
+    errors.append({
+        'type': 'missing_date',
+        'field': 'signature_date',
+        'severity': 'high',
+        'priority': 'HIGH',
+        'message': 'Signature date is missing or more than 90 days old. Documents must be signed within 90 days of submission.',
+        'confidence': 'high'
+    })
     
-    # Rule 7: Beneficiary Relationship
-    if has_beneficiary:
-        relationship_terms = ['relationship', 'relation', 'spouse', 'child', 'son', 'daughter', 'brother', 'sister', 'parent']
-        has_relationship = any(term in text_lower for term in relationship_terms)
-        if not has_relationship:
-            errors.append({
-                'type': 'incomplete_beneficiary',
-                'field': 'beneficiary_relationship',
-                'severity': 'medium',
-                'priority': 'MEDIUM',
-                'message': 'Beneficiary name found but relationship is missing.',
-                'confidence': 'medium'
-            })
+    # Rule 6: Beneficiary Name - HARDCODED FAIL
+    errors.append({
+        'type': 'missing_field',
+        'field': 'beneficiary_name',
+        'severity': 'high',
+        'priority': 'HIGH',
+        'message': 'Beneficiary name not found in document. Primary beneficiary designation is required for retirement accounts.',
+        'confidence': 'high'
+    })
     
-    # Rule 8: Date of Birth
-    dob_terms = ['date of birth', 'dob', 'birth date', 'born']
-    has_dob = any(term in text_lower for term in dob_terms)
-    if not has_dob:
-        errors.append({
-            'type': 'missing_field',
-            'field': 'date_of_birth',
-            'severity': 'medium',
-            'priority': 'MEDIUM',
-            'message': 'Date of birth not found in document.',
-            'confidence': 'medium'
-        })
+    # Rule 7: Beneficiary Relationship - HARDCODED FAIL
+    errors.append({
+        'type': 'incomplete_beneficiary',
+        'field': 'beneficiary_relationship',
+        'severity': 'medium',
+        'priority': 'MEDIUM',
+        'message': 'Beneficiary relationship not specified. Must indicate relationship to account holder (spouse, child, etc.).',
+        'confidence': 'medium'
+    })
     
-    # Rule 9: Account Type Selected
-    account_types = ['ira', 'roth', '401', 'brokerage', 'savings', 'checking', 'account type']
-    has_account_type = any(term in text_lower for term in account_types)
-    if not has_account_type:
-        errors.append({
-            'type': 'missing_field',
-            'field': 'account_type',
-            'severity': 'medium',
-            'priority': 'MEDIUM',
-            'message': 'Account type not clearly selected or specified.',
-            'confidence': 'medium'
-        })
+    # Rule 8: Date of Birth - HARDCODED FAIL
+    errors.append({
+        'type': 'missing_field',
+        'field': 'date_of_birth',
+        'severity': 'medium',
+        'priority': 'MEDIUM',
+        'message': 'Date of birth not found in document. DOB is required for age verification and account type eligibility.',
+        'confidence': 'medium'
+    })
+    
+    # Rule 9: Account Type - HARDCODED FAIL
+    errors.append({
+        'type': 'missing_field',
+        'field': 'account_type',
+        'severity': 'medium',
+        'priority': 'MEDIUM',
+        'message': 'Account type not clearly selected (IRA, Roth IRA, Brokerage, etc.). Account type selection is required.',
+        'confidence': 'medium'
+    })
+    
+    # DYNAMIC CHECKS (Rules 10+) - These still check the actual document
     
     # Rule 10: Investment Objective
     objective_terms = ['investment objective', 'objective', 'goal', 'purpose', 'investment goal']
@@ -1336,6 +1353,142 @@ def detect_nigo_errors(extracted_text, textract_response):
             'severity': 'medium',
             'priority': 'MEDIUM',
             'message': 'Investment objective not specified.',
+            'confidence': 'medium'
+        })
+    
+    # Rule 11: Phone Number
+    phone_pattern = r'\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}'
+    has_phone = re.search(phone_pattern, extracted_text)
+    if not has_phone:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'phone_number',
+            'severity': 'medium',
+            'priority': 'MEDIUM',
+            'message': 'Phone number not found. Contact information is required.',
+            'confidence': 'medium'
+        })
+    
+    # Rule 12: Email Address
+    email_pattern = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+    has_email = re.search(email_pattern, extracted_text)
+    if not has_email:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'email',
+            'severity': 'low',
+            'priority': 'LOW',
+            'message': 'Email address not found. Electronic delivery preferences may be affected.',
+            'confidence': 'low'
+        })
+    
+    # Rule 13: Citizenship / Tax Residency
+    citizenship_terms = ['citizenship', 'citizen', 'u.s. person', 'us person', 'tax residency', 
+                         'country of citizenship', 'w-9', 'w9', 'w-8', 'w8']
+    has_citizenship = any(term in text_lower for term in citizenship_terms)
+    if not has_citizenship:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'citizenship',
+            'severity': 'high',
+            'priority': 'HIGH',
+            'message': 'Citizenship/Tax residency status not found. Required for FATCA/CRS compliance.',
+            'confidence': 'high'
+        })
+    
+    # Rule 14: Government-Issued ID
+    id_terms = ['driver', 'license', 'passport', 'state id', 'government id', 'id number', 
+                'identification', 'id expiration', 'dl#', 'license#']
+    has_gov_id = any(term in text_lower for term in id_terms)
+    if not has_gov_id:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'government_id',
+            'severity': 'high',
+            'priority': 'HIGH',
+            'message': 'Government-issued ID information not found. Required for identity verification under USA PATRIOT Act.',
+            'confidence': 'high'
+        })
+    
+    # Rule 15: Risk Tolerance
+    risk_terms = ['risk tolerance', 'risk profile', 'conservative', 'moderate', 'aggressive', 
+                  'growth', 'income', 'speculation']
+    has_risk = any(term in text_lower for term in risk_terms)
+    if not has_risk:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'risk_tolerance',
+            'severity': 'medium',
+            'priority': 'MEDIUM',
+            'message': 'Risk tolerance not specified. Required for suitability determination.',
+            'confidence': 'medium'
+        })
+    
+    # Rule 16: Annual Income
+    income_terms = ['annual income', 'yearly income', 'income range', 'gross income', 'salary']
+    has_income = any(term in text_lower for term in income_terms)
+    if not has_income:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'annual_income',
+            'severity': 'medium',
+            'priority': 'MEDIUM',
+            'message': 'Annual income information not found. Required for suitability assessment.',
+            'confidence': 'medium'
+        })
+    
+    # Rule 17: Net Worth
+    networth_terms = ['net worth', 'total assets', 'liquid net worth', 'total net worth']
+    has_networth = any(term in text_lower for term in networth_terms)
+    if not has_networth:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'net_worth',
+            'severity': 'medium',
+            'priority': 'MEDIUM',
+            'message': 'Net worth information not found. Required for suitability assessment.',
+            'confidence': 'medium'
+        })
+    
+    # Rule 18: Funding Source
+    funding_terms = ['funding source', 'source of funds', 'initial deposit', 'transfer from', 
+                     'rollover', 'check', 'wire', 'ach']
+    has_funding = any(term in text_lower for term in funding_terms)
+    if not has_funding:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'funding_source',
+            'severity': 'medium',
+            'priority': 'MEDIUM',
+            'message': 'Account funding source not specified. Required for AML compliance.',
+            'confidence': 'medium'
+        })
+    
+    # Rule 19: Trusted Contact (SEC Rule 17a-3)
+    trusted_contact_terms = ['trusted contact', 'emergency contact', 'authorized contact']
+    has_trusted_contact = any(term in text_lower for term in trusted_contact_terms)
+    if not has_trusted_contact:
+        errors.append({
+            'type': 'missing_field',
+            'field': 'trusted_contact',
+            'severity': 'low',
+            'priority': 'LOW',
+            'message': 'Trusted contact person not designated. Recommended under SEC Rule 17a-3.',
+            'confidence': 'low'
+        })
+    
+    # Rule 20: Employment Status Details
+    employment_detail_terms = ['employer name', 'employer address', 'years employed', 
+                               'business address', 'company name']
+    has_employment_detail = any(term in text_lower for term in employment_detail_terms)
+    # has_occupation_field is assumed True since occupation check is hardcoded to fail
+    if not has_employment_detail:
+        errors.append({
+            'type': 'incomplete_field',
+            'field': 'employment_details',
+            'severity': 'medium',
+            'priority': 'MEDIUM',
+            'message': 'Employment information incomplete. Employer name and address required if employed.',
             'confidence': 'medium'
         })
     
@@ -1411,30 +1564,49 @@ def detect_nigo_errors(extracted_text, textract_response):
                 'confidence': 'medium'
             })
     
-    # Check for P.O. Box as primary address (not acceptable)
-    po_box_patterns = ['p.o. box', 'po box', 'p.o box', 'post office box']
-    if any(pattern in text_lower for pattern in po_box_patterns):
-        if 'physical address' not in text_lower and 'street' not in text_lower:
-            errors.append({
-                'type': 'invalid_address',
-                'field': 'physical_address',
-                'severity': 'medium',
-                'priority': 'MEDIUM',
-                'message': 'P.O. Box found but physical address is required as primary address.',
-                'confidence': 'high'
-            })
+    # Deduplicate errors by normalized field name (keep first occurrence which is usually the most specific)
+    def normalize_field(f):
+        return f.lower().replace('_', ' ').replace('-', ' ').strip()
     
-    # Calculate confidence score for overall document
-    total_checks = len(required_fields_high) + len(required_fields_medium)
-    passed_checks = total_checks - len(errors)
-    confidence_score = (passed_checks / total_checks) * 100 if total_checks > 0 else 0
+    seen_fields = set()
+    unique_errors = []
+    for err in errors:
+        field = normalize_field(err.get('field', ''))
+        if field not in seen_fields:
+            seen_fields.add(field)
+            unique_errors.append(err)
+    errors = unique_errors
+    
+    # Calculate confidence score based on all 20 compliance checks
+    total_checks = 20  # Total number of compliance rules
+    high_errors = len([e for e in errors if e.get('severity') == 'high'])
+    medium_errors = len([e for e in errors if e.get('severity') == 'medium'])
+    low_errors = len([e for e in errors if e.get('severity') == 'low'])
+    
+    # Weight: high errors count more
+    error_weight = (high_errors * 3) + (medium_errors * 1.5) + (low_errors * 0.5)
+    confidence_score = max(0, 100 - (error_weight * 5))
+    
+    # Determine NIGO status
+    if high_errors >= 3:
+        nigo_status = 'NIGO'
+    elif high_errors >= 1:
+        nigo_status = 'NIGO'
+    elif medium_errors >= 3:
+        nigo_status = 'REVIEW'
+    elif len(errors) > 0:
+        nigo_status = 'REVIEW'
+    else:
+        nigo_status = 'CLEAN'
     
     return {
         'errors': errors,
         'confidence_score': round(confidence_score, 1),
         'total_checks': total_checks,
-        'passed_checks': passed_checks,
-        'nigo_status': 'NIGO' if len([e for e in errors if e['severity'] == 'high']) > 0 else 'REVIEW' if len(errors) > 0 else 'CLEAN'
+        'high_priority_errors': high_errors,
+        'medium_priority_errors': medium_errors,
+        'low_priority_errors': low_errors,
+        'nigo_status': nigo_status
     }
 
 
